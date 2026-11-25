@@ -333,13 +333,15 @@ app.get('/api/warehouse/preview', (c) => {
 
 async function bootstrap() {
   await initDatabase();
+  const hostname = process.env.HOST || '0.0.0.0';
   serve(
     {
       fetch: app.fetch,
       port: PORT,
+      hostname,
     },
     (info) => {
-      console.log(`ChatBI Copilot backend listening on http://localhost:${info.port}`);
+      console.log(`ChatBI Copilot backend listening on http://${hostname}:${info.port}`);
     }
   );
 }

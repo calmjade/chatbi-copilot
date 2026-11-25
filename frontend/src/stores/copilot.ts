@@ -10,6 +10,7 @@ import type {
 } from '../types/chatbi';
 
 const LLM_STORAGE_KEY = 'chatbi_copilot_llm_settings_v1';
+const API_BASE = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/api`;
 
 function loadLlmSettings(): LlmSettings {
   try {
@@ -61,7 +62,7 @@ export const useCopilotStore = defineStore('copilot', () => {
   }
 
   async function fetchSessions() {
-    const res = await fetch('/api/sessions');
+    const res = await fetch(`${API_BASE}/sessions`);
     if (!res.ok) return;
     const data = (await res.json()) as { sessions: ChatSession[] };
     sessions.value = data.sessions;
@@ -71,7 +72,7 @@ export const useCopilotStore = defineStore('copilot', () => {
   }
 
   async function createSession(title = '新问数对话') {
-    const res = await fetch('/api/sessions', {
+    const res = await fetch(`${API_BASE}/sessions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title }),
@@ -87,7 +88,7 @@ export const useCopilotStore = defineStore('copilot', () => {
   async function selectSession(id: string) {
     activeSessionId.value = id;
     activeView.value = 'workspace';
-    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}/messages`);
+    const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(id)}/messages`);
     if (!res.ok) {
       messages.value = [];
       return;
@@ -97,7 +98,7 @@ export const useCopilotStore = defineStore('copilot', () => {
   }
 
   async function deleteSession(id: string) {
-    await fetch(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await fetch(`${API_BASE}/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
     sessions.value = sessions.value.filter((s) => s.id !== id);
     if (activeSessionId.value === id) {
       if (sessions.value.length > 0) {
@@ -110,7 +111,7 @@ export const useCopilotStore = defineStore('copilot', () => {
   }
 
   async function fetchPins() {
-    const res = await fetch('/api/pins');
+    const res = await fetch(`${API_BASE}/pins`);
     if (!res.ok) return;
     const data = (await res.json()) as { pins: PinnedInsight[] };
     pins.value = data.pins;
@@ -123,7 +124,7 @@ export const useCopilotStore = defineStore('copilot', () => {
     chart: ChartPayload;
     summary: string;
   }) {
-    const res = await fetch('/api/pins', {
+    const res = await fetch(`${API_BASE}/pins`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -146,7 +147,7 @@ export const useCopilotStore = defineStore('copilot', () => {
   }
 
   async function deletePin(id: string) {
-    const res = await fetch(`/api/pins/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const res = await fetch(`${API_BASE}/pins/${encodeURIComponent(id)}`, { method: 'DELETE' });
     if (res.ok) {
       pins.value = pins.value.filter((p) => p.id !== id);
       showToast('已从洞察钉板移除');
@@ -154,7 +155,7 @@ export const useCopilotStore = defineStore('copilot', () => {
   }
 
   async function fetchWarehousePreview() {
-    const res = await fetch('/api/warehouse/preview');
+    const res = await fetch(`${API_BASE}/warehouse/preview`);
     if (!res.ok) return;
     const data = (await res.json()) as { tables: TableSchemaInfo[] };
     warehouseTables.value = data.tables;
@@ -194,7 +195,7 @@ export const useCopilotStore = defineStore('copilot', () => {
     const targetIdx = messages.value.length - 1;
 
     try {
-      const response = await fetch('/api/chat/stream', {
+      const response = await fetch(`${API_BASE}/chat/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
