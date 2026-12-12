@@ -68,9 +68,38 @@ function ensureSessionExists(sessionId: string, firstPrompt?: string): string {
   return currentTitle;
 }
 
+const ALLOWED_ORIGINS = (
+  process.env.ALLOWED_ORIGINS || 'http://localhost:9023,http://127.0.0.1:9023,https://calmjade.cn'
+)
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || !raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 const app = new Hono();
 
-app.use('/api/*', cors());
+app.use(
+  '/api/*',
+  cors({
+    origin: (origin) => {
+      if (!origin) return ALLOWED_ORIGINS[0] || '';
+      return ALLOWED_ORIGINS.includes(origin) ? origin : '';
+    },
+  })
+);
+
+app.onError((err, c) => {
+  console.error('[chatbi-copilot] Unhandled error:', err);
+  return c.json({ error: '服务器内部错误，请稍后重试' }, 500);
+});
 
 app.get('/api/health', (c) => {
   const revCount = runQuery('SELECT COUNT(*) AS cnt FROM fact_revenue_monthly')[0]?.cnt ?? 0;
@@ -138,7 +167,7 @@ app.get('/api/sessions/:id/messages', (c) => {
     content: String(r.content),
     sql: r.sql_text ? String(r.sql_text) : undefined,
     table: r.target_table ? String(r.target_table) : undefined,
-    chart: r.chart_json ? JSON.parse(String(r.chart_json)) : undefined,
+    chart: r.chart_json ? safeJsonParse(String(r.chart_json), undefined) : undefined,
     createdAt: String(r.created_at),
   }));
   return c.json({ messages });
@@ -174,38 +203,57 @@ app.post('/api/chat/stream', async (c) => {
     model: body.model,
   };
 
+  let cancelled = false;
   const stream = new ReadableStream<Uint8Array>({
+    cancel() {
+      cancelled = true;
+    },
     async start(controller) {
+      const safeEnqueue = (bytes: Uint8Array): boolean => {
+        if (cancelled) return false;
+        try {
+          controller.enqueue(bytes);
+          return true;
+        } catch {
+          cancelled = true;
+          return false;
+        }
+      };
+
       try {
-        controller.enqueue(formatSse('step', { step: '正在解析语义维度与时间范围...' }));
+        if (!safeEnqueue(formatSse('step', { step: '正在解析语义维度与时间范围...' }))) return;
         await sleep(120);
 
         const plan = await generateNl2SqlPlan(prompt, llmConfig);
         for (const stepText of plan.steps) {
-          controller.enqueue(formatSse('step', { step: stepText }));
+          if (!safeEnqueue(formatSse('step', { step: stepText }))) return;
           await sleep(90);
         }
 
-        controller.enqueue(
-          formatSse('sql', {
-            sql: plan.sql,
-            table: plan.table,
-            engine: plan.engine,
-          })
-        );
+        if (
+          !safeEnqueue(
+            formatSse('sql', {
+              sql: plan.sql,
+              table: plan.table,
+              engine: plan.engine,
+            })
+          )
+        ) {
+          return;
+        }
         await sleep(90);
 
-        const queryRes = queryReadOnly(plan.sql);
+        const queryRes = plan.prefetchedResult ?? queryReadOnly(plan.sql);
         const chartPayload = buildChartPayload(plan, queryRes.columns, queryRes.rows);
         const narrative = generateAnalystNarrative(plan, queryRes.rows);
 
         const chunks = splitNarrativeChunks(narrative);
         for (const chunk of chunks) {
-          controller.enqueue(formatSse('delta', { text: chunk }));
+          if (!safeEnqueue(formatSse('delta', { text: chunk }))) return;
           await sleep(18);
         }
 
-        controller.enqueue(formatSse('chart', chartPayload));
+        if (!safeEnqueue(formatSse('chart', chartPayload))) return;
         await sleep(60);
 
         const assistantMsgId = `msg-${crypto.randomUUID().slice(0, 10)}`;
@@ -223,7 +271,7 @@ app.post('/api/chat/stream', async (c) => {
           ]
         );
 
-        controller.enqueue(
+        safeEnqueue(
           formatSse('done', {
             messageId: assistantMsgId,
             sessionId,
@@ -231,9 +279,15 @@ app.post('/api/chat/stream', async (c) => {
         );
       } catch (err) {
         const message = err instanceof Error ? err.message : '流式问数处理失败';
-        controller.enqueue(formatSse('error', { error: message }));
+        safeEnqueue(formatSse('error', { error: message }));
       } finally {
-        controller.close();
+        if (!cancelled) {
+          try {
+            controller.close();
+          } catch {
+            // ignore already-closed stream
+          }
+        }
       }
     },
   });
@@ -259,8 +313,8 @@ app.get('/api/pins', (c) => {
     question: String(r.question),
     sql: String(r.sql_text),
     chartType: String(r.chart_type),
-    option: JSON.parse(String(r.option_json)),
-    table: JSON.parse(String(r.table_json)),
+    option: safeJsonParse(String(r.option_json), {}),
+    table: safeJsonParse(String(r.table_json), { columns: [], rows: [] }),
     summary: String(r.summary_text),
     createdAt: String(r.created_at),
   }));
@@ -278,41 +332,44 @@ app.post('/api/pins', async (c) => {
     summary?: string;
   };
 
-  if (!body.title || !body.option) {
-    return c.json({ error: '缺少必填字段 title 或 option' }, 400);
+  const title = typeof body.title === 'string' ? body.title.trim() : '';
+  if (!title || title.length > 160 || !body.option || typeof body.option !== 'object' || Array.isArray(body.option)) {
+    return c.json({ error: '参数无效：title (<=160字) 与 option 对象为必填项' }, 400);
+  }
+  const question = typeof body.question === 'string' ? body.question.slice(0, 500) : title;
+  const sql = typeof body.sql === 'string' ? body.sql.slice(0, 4000) : '';
+  const chartType = typeof body.chartType === 'string' ? body.chartType.slice(0, 24) : 'bar';
+  const summary = typeof body.summary === 'string' ? body.summary.slice(0, 2000) : '';
+  const tableData =
+    body.table && typeof body.table === 'object' && Array.isArray(body.table.columns) && Array.isArray(body.table.rows)
+      ? { columns: body.table.columns.slice(0, 50), rows: body.table.rows.slice(0, 500) }
+      : { columns: [], rows: [] };
+  const serializedOption = JSON.stringify(body.option);
+  const serializedTable = JSON.stringify(tableData);
+  if (serializedOption.length > 64_000 || serializedTable.length > 256_000) {
+    return c.json({ error: '图表或表格数据体积超出限制' }, 400);
   }
 
   const id = `pin-${crypto.randomUUID().slice(0, 8)}`;
   const createdAt = nowIso();
-  const tableData = body.table || { columns: [], rows: [] };
 
   executeWrite(
     `INSERT INTO pinned_insights (id, title, question, sql_text, chart_type, option_json, table_json, summary_text, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      id,
-      body.title,
-      body.question || body.title,
-      body.sql || '',
-      body.chartType || 'bar',
-      JSON.stringify(body.option),
-      JSON.stringify(tableData),
-      body.summary || '',
-      createdAt,
-    ]
+    [id, title, question, sql, chartType, serializedOption, serializedTable, summary, createdAt]
   );
 
   return c.json(
     {
       pin: {
         id,
-        title: body.title,
-        question: body.question || body.title,
-        sql: body.sql || '',
-        chartType: body.chartType || 'bar',
+        title,
+        question,
+        sql,
+        chartType,
         option: body.option,
         table: tableData,
-        summary: body.summary || '',
+        summary,
         createdAt,
       },
     },

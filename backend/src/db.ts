@@ -6,6 +6,12 @@ import initSqlJs, { type Database, type SqlValue } from 'sql.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.resolve(__dirname, '../data');
 const DB_PATH = path.join(DATA_DIR, 'chatbi.sqlite');
+const MAX_READ_ONLY_ROWS = 500;
+const ALLOWED_WAREHOUSE_TABLES = new Set([
+  'fact_revenue_monthly',
+  'dim_suppliers_quality',
+  'fact_inventory_alerts',
+]);
 
 export interface QueryResult {
   columns: string[];
@@ -23,12 +29,14 @@ export interface TableSchemaInfo {
 
 let dbInstance: Database | null = null;
 
-/** Persist the in-memory sql.js database to ./data/chatbi.sqlite */
+/** Persist the in-memory sql.js database atomically to ./data/chatbi.sqlite */
 export function persistDb(): void {
   if (!dbInstance) return;
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const data = dbInstance.export();
-  fs.writeFileSync(DB_PATH, Buffer.from(data));
+  const tmpPath = `${DB_PATH}.tmp.${process.pid}`;
+  fs.writeFileSync(tmpPath, Buffer.from(data));
+  fs.renameSync(tmpPath, DB_PATH);
 }
 
 /** Deterministic PRNG for reproducible analytical seed data */
@@ -315,39 +323,132 @@ export function getDb(): Database {
   return dbInstance;
 }
 
-/** Validate and execute a strictly read-only SELECT/WITH SQL statement */
+function stripCommentsAndStrings(sql: string): string {
+  let out = '';
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1] ?? '';
+    if (ch === '-' && next === '-') {
+      out += ' ';
+      i += 2;
+      while (i < sql.length && sql[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out += ' ';
+      i += 2;
+      let closed = false;
+      while (i + 1 < sql.length) {
+        if (sql[i] === '*' && sql[i + 1] === '/') {
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        throw new Error('安全策略拒绝：检测到未闭合块注释');
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      out += ' ';
+      i += 1;
+      let closed = false;
+      while (i < sql.length) {
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          closed = true;
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) {
+        throw new Error('安全策略拒绝：检测到未闭合字符串字面量');
+      }
+      out += ' ';
+      continue;
+    }
+    if (ch === '"' || ch === '`' || ch === '[' || ch === ']') {
+      out += ' ';
+      i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function extractCteNames(strippedSql: string): Set<string> {
+  const names = new Set<string>();
+  const cteRegex = /\b(?:WITH|,)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(/gi;
+  let m: RegExpExecArray | null;
+  while ((m = cteRegex.exec(strippedSql)) !== null) {
+    names.add(m[1].toLowerCase());
+  }
+  return names;
+}
+
+/** Validate and execute a strictly read-only SELECT/WITH SQL statement on warehouse tables */
 export function queryReadOnly(sql: string): QueryResult {
   const db = getDb();
   const trimmed = sql.trim().replace(/;+\s*$/, '');
-  if (!/^(SELECT|WITH)\b/i.test(trimmed)) {
+  const stripped = stripCommentsAndStrings(trimmed);
+  if (stripped.includes(';')) {
+    throw new Error('安全策略拒绝：禁止执行多条 SQL 语句');
+  }
+  if (!/^(SELECT|WITH)\b/i.test(stripped.trimStart())) {
     throw new Error('安全策略拒绝：仅允许执行只读 SELECT / WITH 查询语句');
   }
-  const forbidden = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM)\b/i;
-  if (forbidden.test(trimmed)) {
-    throw new Error('安全策略拒绝：检测到非只读 SQL 关键字');
+  const forbidden = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|SQLITE_MASTER|SQLITE_SCHEMA|SQLITE_TEMP_MASTER|LOAD_EXTENSION|CHAT_SESSIONS|CHAT_MESSAGES|PINNED_INSIGHTS)\b/i;
+  if (forbidden.test(stripped)) {
+    throw new Error('安全策略拒绝：检测到受限关键字或非数仓表');
+  }
+
+  const cteNames = extractCteNames(stripped);
+  const tableRefRegex = /\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_.]*)/gi;
+  let tableMatch: RegExpExecArray | null;
+  while ((tableMatch = tableRefRegex.exec(stripped)) !== null) {
+    const tableName = tableMatch[1].toLowerCase();
+    if (tableName === '(' || cteNames.has(tableName)) continue;
+    if (!ALLOWED_WAREHOUSE_TABLES.has(tableName)) {
+      throw new Error(`安全策略拒绝：禁止查询非数仓白名单表 (${tableMatch[1]})`);
+    }
   }
 
   const stmt = db.prepare(trimmed);
-  const columns = stmt.getColumnNames();
-  const rows: Record<string, SqlValue>[] = [];
-  while (stmt.step()) {
-    rows.push(stmt.getAsObject());
+  try {
+    const columns = stmt.getColumnNames();
+    const rows: Record<string, SqlValue>[] = [];
+    while (stmt.step() && rows.length < MAX_READ_ONLY_ROWS) {
+      rows.push(stmt.getAsObject());
+    }
+    return { columns, rows };
+  } finally {
+    stmt.free();
   }
-  stmt.free();
-  return { columns, rows };
 }
 
 /** Execute a parameterized query or statement and optionally persist */
 export function runQuery(sql: string, params: SqlValue[] = []): Record<string, SqlValue>[] {
   const db = getDb();
   const stmt = db.prepare(sql);
-  stmt.bind(params);
-  const rows: Record<string, SqlValue>[] = [];
-  while (stmt.step()) {
-    rows.push(stmt.getAsObject());
+  try {
+    stmt.bind(params);
+    const rows: Record<string, SqlValue>[] = [];
+    while (stmt.step()) {
+      rows.push(stmt.getAsObject());
+    }
+    return rows;
+  } finally {
+    stmt.free();
   }
-  stmt.free();
-  return rows;
 }
 
 export function executeWrite(sql: string, params: SqlValue[] = []): void {

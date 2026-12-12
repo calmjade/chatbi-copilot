@@ -1,5 +1,6 @@
 import type { SqlValue } from 'sql.js';
-import { queryReadOnly } from './db.js';
+import { queryReadOnly, type QueryResult } from './db.js';
+import { validateExternalUrl } from './ssrf.js';
 
 export type ChartKind = 'bar' | 'line' | 'pie' | 'table';
 
@@ -22,6 +23,7 @@ export interface Nl2SqlPlan {
   unit: string;
   engine: 'deterministic' | 'llm';
   steps: string[];
+  prefetchedResult?: QueryResult;
 }
 
 export interface LlmConfig {
@@ -308,13 +310,39 @@ export function parseChineseIntentDeterministic(prompt: string): Nl2SqlPlan {
   };
 }
 
-/** Optional OpenAI-compatible NL2SQL enhancement when API key is provided */
-async function tryLlmNl2Sql(prompt: string, llm: LlmConfig): Promise<Nl2SqlPlan | null> {
-  const apiKey = llm.apiKey?.trim() || process.env.OPENAI_API_KEY?.trim();
+const DEFAULT_LLM_BASE_URL = 'https://api.openai.com/v1';
+
+export function resolveLlmRequestConfig(llm: LlmConfig): {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+} | null {
+  const customBaseUrl = llm.baseUrl?.trim();
+  const userApiKey = llm.apiKey?.trim();
+  const envBaseUrl = process.env.OPENAI_BASE_URL?.trim();
+  const envApiKey = process.env.OPENAI_API_KEY?.trim();
+
+  // Never send server-side OPENAI_API_KEY to a caller-supplied baseUrl.
+  const normalizedDefault = (envBaseUrl || DEFAULT_LLM_BASE_URL).replace(/\/+$/, '');
+  const normalizedCustom = customBaseUrl ? customBaseUrl.replace(/\/+$/, '') : '';
+  const isCustomEndpoint = Boolean(normalizedCustom && normalizedCustom !== normalizedDefault);
+
+  const apiKey = isCustomEndpoint ? userApiKey : userApiKey || envApiKey;
   if (!apiKey) return null;
 
-  const baseUrl = (llm.baseUrl?.trim() || process.env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const baseUrl = normalizedCustom || normalizedDefault;
   const model = llm.model?.trim() || process.env.OPENAI_MODEL?.trim() || 'gpt-4o-mini';
+  return { apiKey, baseUrl, model };
+}
+
+/** Optional OpenAI-compatible NL2SQL enhancement when API key is provided */
+async function tryLlmNl2Sql(prompt: string, llm: LlmConfig): Promise<Nl2SqlPlan | null> {
+  const resolved = resolveLlmRequestConfig(llm);
+  if (!resolved) return null;
+  const { apiKey, baseUrl, model } = resolved;
+
+  const urlCheck = await validateExternalUrl(baseUrl);
+  if (!urlCheck.ok) return null;
 
   const systemPrompt = `你是 ChatBI 数仓 NL2SQL 专家。请将用户的中文业务问题转换为严格只读的 SQLite SELECT 语句，并返回纯 JSON（不要 markdown 代码块）。
 可用表结构：
@@ -366,8 +394,8 @@ async function tryLlmNl2Sql(prompt: string, llm: LlmConfig): Promise<Nl2SqlPlan 
     if (!parsed.sql || !parsed.xField || !Array.isArray(parsed.seriesFields) || parsed.seriesFields.length === 0) {
       return null;
     }
-    // Dry-run validate query works cleanly
-    queryReadOnly(parsed.sql);
+    // Dry-run validate query works cleanly and reuse result to avoid double execution
+    const prefetchedResult = queryReadOnly(parsed.sql);
 
     return {
       intent: 'llm_custom',
@@ -389,6 +417,7 @@ async function tryLlmNl2Sql(prompt: string, llm: LlmConfig): Promise<Nl2SqlPlan 
         `生成只读 SQL 并校验表 [${parsed.table || 'fact_revenue_monthly'}] 权限...`,
         '执行 SQLite 查询并构建可视化图表...',
       ],
+      prefetchedResult,
     };
   } catch {
     return null;

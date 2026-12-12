@@ -14,7 +14,7 @@ const API_BASE = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/api`;
 
 function loadLlmSettings(): LlmSettings {
   try {
-    const raw = localStorage.getItem(LLM_STORAGE_KEY);
+    const raw = sessionStorage.getItem(LLM_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<LlmSettings>;
       return {
@@ -57,8 +57,8 @@ export const useCopilotStore = defineStore('copilot', () => {
 
   function saveLlmSettings(next: LlmSettings) {
     llmSettings.value = { ...next };
-    localStorage.setItem(LLM_STORAGE_KEY, JSON.stringify(next));
-    showToast(next.apiKey ? '已保存大模型增强配置' : '已切换为内置零配置中文 NL2SQL 引擎');
+    sessionStorage.setItem(LLM_STORAGE_KEY, JSON.stringify(next));
+    showToast(next.apiKey ? '已保存大模型增强配置（仅当前会话有效）' : '已切换为内置零配置中文 NL2SQL 引擎');
   }
 
   async function fetchSessions() {
